@@ -3,7 +3,9 @@ use bincode::{Decode, Encode};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use turbo_rcstr::RcStr;
-use turbo_tasks::{NonLocalValue, ResolvedVc, TaskInput, Upcast, Vc, trace::TraceRawVcs};
+use turbo_tasks::{
+    FxIndexMap, NonLocalValue, ResolvedVc, TaskInput, Upcast, Vc, trace::TraceRawVcs,
+};
 use turbo_tasks_fs::FileSystemPath;
 use turbo_tasks_hash::DeterministicHash;
 
@@ -22,8 +24,8 @@ use crate::{
         module_batches::BatchingConfig,
     },
     output::{
-        ExpandOutputAssetsInput, OutputAsset, OutputAssets, OutputAssetsReferences,
-        OutputAssetsWithReferenced, expand_output_assets,
+        ExpandOutputAssetsInput, OutputAsset, OutputAssets, OutputAssetsWithReferenced,
+        expand_output_assets,
     },
     reference::ModuleReference,
 };
@@ -78,6 +80,29 @@ pub enum SourceMapsType {
     None,
 }
 
+/// Suffix to append to asset URLs.
+#[turbo_tasks::value(shared)]
+#[derive(Debug, Clone)]
+pub enum AssetSuffix {
+    /// No suffix.
+    None,
+    /// A constant suffix to append to URLs.
+    Constant(RcStr),
+    /// Infer the suffix at runtime from the script src attribute.
+    /// Only valid in browser runtime for chunk loading, not for static asset URL generation.
+    Inferred,
+    /// Read the suffix from a global variable at runtime.
+    /// Used for server-side rendering where the suffix is set via `globalThis.{global_name}`.
+    FromGlobal(RcStr),
+}
+
+/// URL behavior configuration for static assets.
+#[turbo_tasks::value(shared)]
+#[derive(Debug, Clone)]
+pub struct UrlBehavior {
+    pub suffix: AssetSuffix,
+}
+
 #[derive(
     Debug,
     TaskInput,
@@ -104,8 +129,15 @@ pub enum ChunkGroupType {
 pub struct ChunkGroupResult {
     pub assets: ResolvedVc<OutputAssets>,
     pub referenced_assets: ResolvedVc<OutputAssets>,
-    pub references: ResolvedVc<OutputAssetsReferences>,
     pub availability_info: AvailabilityInfo,
+    /// Map from async module to its async loader chunk item.
+    /// This preserves the module→loader relationship for async loaders,
+    /// allowing downstream code to look up pre-computed chunk outputs
+    /// instead of recomputing them.
+    #[bincode(with = "turbo_bincode::indexmap")]
+    #[allow(clippy::type_complexity)]
+    pub async_loaders_by_module:
+        FxIndexMap<ResolvedVc<Box<dyn ChunkableModule>>, ResolvedVc<Box<dyn ChunkItem>>>,
 }
 
 impl ChunkGroupResult {
@@ -113,8 +145,8 @@ impl ChunkGroupResult {
         ChunkGroupResult {
             assets: ResolvedVc::cell(vec![]),
             referenced_assets: ResolvedVc::cell(vec![]),
-            references: ResolvedVc::cell(vec![]),
             availability_info: AvailabilityInfo::root(),
+            async_loaders_by_module: FxIndexMap::default(),
         }
         .cell()
     }
@@ -123,8 +155,8 @@ impl ChunkGroupResult {
         ChunkGroupResult {
             assets: ResolvedVc::cell(vec![]),
             referenced_assets: ResolvedVc::cell(vec![]),
-            references: ResolvedVc::cell(vec![]),
             availability_info: AvailabilityInfo::root(),
+            async_loaders_by_module: FxIndexMap::default(),
         }
         .resolved_cell()
     }
@@ -134,10 +166,16 @@ impl ChunkGroupResult {
 impl ChunkGroupResult {
     #[turbo_tasks::function]
     pub async fn output_assets_with_referenced(&self) -> Result<Vc<OutputAssetsWithReferenced>> {
+        let references: Vec<_> = self
+            .async_loaders_by_module
+            .values()
+            .map(|loader| ResolvedVc::upcast(*loader))
+            .collect();
+
         Ok(OutputAssetsWithReferenced {
             assets: self.assets,
             referenced_assets: self.referenced_assets,
-            references: self.references,
+            references: ResolvedVc::cell(references),
         }
         .cell())
     }
@@ -145,6 +183,11 @@ impl ChunkGroupResult {
     #[turbo_tasks::function]
     pub async fn concatenate(&self, next: Vc<Self>) -> Result<Vc<Self>> {
         let next = next.await?;
+
+        // Merge async_loaders_by_module maps
+        let mut merged_async_loaders = self.async_loaders_by_module.clone();
+        merged_async_loaders.extend(next.async_loaders_by_module.iter().map(|(k, v)| (*k, *v)));
+
         Ok(ChunkGroupResult {
             assets: self.assets.concatenate(*next.assets).to_resolved().await?,
             referenced_assets: self
@@ -152,12 +195,8 @@ impl ChunkGroupResult {
                 .concatenate(*next.referenced_assets)
                 .to_resolved()
                 .await?,
-            references: self
-                .references
-                .concatenate(*next.references)
-                .to_resolved()
-                .await?,
             availability_info: next.availability_info,
+            async_loaders_by_module: merged_async_loaders,
         }
         .cell())
     }
@@ -173,11 +212,9 @@ impl ChunkGroupResult {
                     .copied()
                     .map(ExpandOutputAssetsInput::Asset)
                     .chain(
-                        self.references
-                            .await?
-                            .into_iter()
-                            .copied()
-                            .map(ExpandOutputAssetsInput::Reference),
+                        self.async_loaders_by_module
+                            .values()
+                            .map(|v| ExpandOutputAssetsInput::Reference(ResolvedVc::upcast(*v))),
                     ),
                 false,
             )
@@ -194,6 +231,13 @@ impl ChunkGroupResult {
 
     #[turbo_tasks::function]
     pub async fn referenced_assets(&self) -> Result<Vc<OutputAssets>> {
+        // Derive references from async_loaders_by_module
+        let references = self
+            .async_loaders_by_module
+            .values()
+            .copied()
+            .map(ResolvedVc::upcast);
+
         Ok(Vc::cell(
             expand_output_assets(
                 self.referenced_assets
@@ -201,13 +245,7 @@ impl ChunkGroupResult {
                     .into_iter()
                     .copied()
                     .map(ExpandOutputAssetsInput::Asset)
-                    .chain(
-                        self.references
-                            .await?
-                            .into_iter()
-                            .copied()
-                            .map(ExpandOutputAssetsInput::Reference),
-                    ),
+                    .chain(references.map(ExpandOutputAssetsInput::Reference)),
                 false,
             )
             .await?,
@@ -329,6 +367,16 @@ pub trait ChunkingContext {
         original_asset_ident: Vc<AssetIdent>,
         tag: Option<RcStr>,
     ) -> Vc<FileSystemPath>;
+
+    /// Returns the URL behavior for a given tag.
+    /// This determines how asset URLs are suffixed (e.g., for deployment IDs).
+    #[turbo_tasks::function]
+    fn url_behavior(self: Vc<Self>, _tag: Option<RcStr>) -> Vc<UrlBehavior> {
+        UrlBehavior {
+            suffix: AssetSuffix::Inferred,
+        }
+        .cell()
+    }
 
     #[turbo_tasks::function]
     fn is_hot_module_replacement_enabled(self: Vc<Self>) -> Vc<bool> {

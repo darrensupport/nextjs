@@ -6,11 +6,10 @@ use turbo_tasks_fs::FileSystemPath;
 use turbopack_core::{
     asset::Asset,
     chunk::{
-        Chunk, ChunkGroupResult, ChunkItem, ChunkType, ChunkableModule, ChunkingConfig,
-        ChunkingConfigs, ChunkingContext, EntryChunkGroupResult, EvaluatableAssets, MinifyType,
-        SourceMapSourceType, SourceMapsType, UnusedReferences,
-        availability_info::AvailabilityInfo,
-        chunk_group::{MakeChunkGroupResult, make_chunk_group},
+        AssetSuffix, Chunk, ChunkGroupResult, ChunkItem, ChunkType, ChunkableModule,
+        ChunkingConfig, ChunkingConfigs, ChunkingContext, EntryChunkGroupResult, EvaluatableAssets,
+        MinifyType, SourceMapSourceType, SourceMapsType, UnusedReferences, UrlBehavior,
+        availability_info::AvailabilityInfo, chunk_group::make_chunk_group,
         chunk_id_strategy::ModuleIdStrategy,
     },
     environment::Environment,
@@ -57,6 +56,16 @@ impl NodeJsChunkingContextBuilder {
 
     pub fn client_roots_override(mut self, tag: RcStr, path: FileSystemPath) -> Self {
         self.chunking_context.client_roots.insert(tag, path);
+        self
+    }
+
+    pub fn url_behavior_override(mut self, tag: RcStr, behavior: UrlBehavior) -> Self {
+        self.chunking_context.url_behaviors.insert(tag, behavior);
+        self
+    }
+
+    pub fn default_url_behavior(mut self, behavior: UrlBehavior) -> Self {
+        self.chunking_context.default_url_behavior = Some(behavior);
         self
     }
 
@@ -172,6 +181,11 @@ pub struct NodeJsChunkingContext {
     /// Static assets requested from this url base
     #[bincode(with = "turbo_bincode::indexmap")]
     asset_prefixes: FxIndexMap<RcStr, RcStr>,
+    /// URL behavior overrides for different tags.
+    #[bincode(with = "turbo_bincode::indexmap")]
+    url_behaviors: FxIndexMap<RcStr, UrlBehavior>,
+    /// Default URL behavior when no tag-specific override is found.
+    default_url_behavior: Option<UrlBehavior>,
     /// The environment chunks will be evaluated in.
     environment: ResolvedVc<Environment>,
     /// The kind of runtime to include in the output.
@@ -228,6 +242,8 @@ impl NodeJsChunkingContext {
                 asset_root_paths: Default::default(),
                 asset_prefix: None,
                 asset_prefixes: Default::default(),
+                url_behaviors: Default::default(),
+                default_url_behavior: None,
                 enable_file_tracing: false,
                 enable_nested_async_availability: false,
                 enable_module_merging: false,
@@ -449,6 +465,18 @@ impl ChunkingContext for NodeJsChunkingContext {
     }
 
     #[turbo_tasks::function]
+    fn url_behavior(&self, tag: Option<RcStr>) -> Vc<UrlBehavior> {
+        tag.as_ref()
+            .and_then(|tag| self.url_behaviors.get(tag))
+            .cloned()
+            .or_else(|| self.default_url_behavior.clone())
+            .unwrap_or(UrlBehavior {
+                suffix: AssetSuffix::Inferred,
+            })
+            .cell()
+    }
+
+    #[turbo_tasks::function]
     async fn chunk_group(
         self: ResolvedVc<Self>,
         ident: Vc<AssetIdent>,
@@ -459,12 +487,7 @@ impl ChunkingContext for NodeJsChunkingContext {
         let span = tracing::info_span!("chunking", name = display(ident.to_string().await?));
         async move {
             let modules = chunk_group.entries();
-            let MakeChunkGroupResult {
-                chunks,
-                referenced_output_assets,
-                references,
-                availability_info,
-            } = make_chunk_group(
+            let result = make_chunk_group(
                 modules,
                 module_graph,
                 ResolvedVc::upcast(self),
@@ -472,7 +495,7 @@ impl ChunkingContext for NodeJsChunkingContext {
             )
             .await?;
 
-            let chunks = chunks.await?;
+            let chunks = result.chunks.await?;
 
             let assets = chunks
                 .iter()
@@ -482,9 +505,9 @@ impl ChunkingContext for NodeJsChunkingContext {
 
             Ok(ChunkGroupResult {
                 assets: ResolvedVc::cell(assets),
-                referenced_assets: ResolvedVc::cell(referenced_output_assets),
-                references: ResolvedVc::cell(references),
-                availability_info,
+                referenced_assets: ResolvedVc::cell(result.referenced_output_assets),
+                availability_info: result.availability_info,
+                async_loaders_by_module: result.async_loaders_by_module,
             }
             .cell())
         }
@@ -513,12 +536,7 @@ impl ChunkingContext for NodeJsChunkingContext {
                 .iter()
                 .map(|&asset| ResolvedVc::upcast::<Box<dyn Module>>(asset));
 
-            let MakeChunkGroupResult {
-                chunks,
-                mut referenced_output_assets,
-                references,
-                availability_info,
-            } = make_chunk_group(
+            let result = make_chunk_group(
                 entries,
                 module_graph,
                 ResolvedVc::upcast(self),
@@ -526,7 +544,9 @@ impl ChunkingContext for NodeJsChunkingContext {
             )
             .await?;
 
-            let chunks = chunks.await?;
+            let chunks = result.chunks.await?;
+            let references = result.references();
+            let mut referenced_output_assets = result.referenced_output_assets;
 
             let extra_chunks = extra_chunks.await?;
             let mut other_chunks = chunks
@@ -560,7 +580,7 @@ impl ChunkingContext for NodeJsChunkingContext {
 
             Ok(EntryChunkGroupResult {
                 asset,
-                availability_info,
+                availability_info: result.availability_info,
             }
             .cell())
         }
