@@ -20,7 +20,13 @@ const customJestConfig = {
     '<rootDir>/../packages/font/src/',
     '<rootDir>/../packages/next-routing/',
   ],
-  modulePathIgnorePatterns: ['/\\.next/'],
+  modulePathIgnorePatterns: [
+    '/\\.next/',
+    '<rootDir>/../packages/next/src/compiled/',
+    '<rootDir>/../test/development/',
+    '<rootDir>/../test/e2e/',
+    '<rootDir>/../test/production/',
+  ],
   modulePaths: ['<rootDir>/lib'],
   transformIgnorePatterns: ['/next[/\\\\]dist/', '/\\.next/'],
   moduleNameMapper: {
