@@ -1049,7 +1049,6 @@ impl<B: BackingStorage> TurboTasksBackendInner<B> {
         #[cfg(feature = "print_cache_item_size")]
         let task_cache_stats: Mutex<FxHashMap<_, TaskCacheStats>> =
             Mutex::new(FxHashMap::default());
-
         // Helper to encode task data and handle errors/stats
         let encode_category = |task_id: TaskId,
                                data: &TaskStorage,
@@ -1080,118 +1079,97 @@ impl<B: BackingStorage> TurboTasksBackendInner<B> {
                 }
             }
         };
+        // Helper to encode a TaskStorage into a SnapshotItem
+        // encode_meta/encode_data control whether to encode each category
+        let encode_snapshot_item =
+            |task_id: TaskId,
+             inner: &TaskStorage,
+             encode_meta: bool,
+             encode_data: bool,
+             buffer: &mut TurboBincodeBuffer| {
+                if task_id.is_transient() {
+                    debug_assert!(
+                        false,
+                        "We should never attempt to snapshot transient tasks: {task_id}: {inner:?}"
+                    );
+                    return SnapshotItem {
+                        task_id,
+                        meta: None,
+                        data: None,
+                        task_type: None,
+                    };
+                }
 
-        let preprocess = |task_id: TaskId, inner: &TaskStorage| {
-            if task_id.is_transient() {
-                return (None, None, None);
-            }
+                #[cfg(feature = "print_cache_item_size")]
+                if encode_meta {
+                    task_cache_stats
+                        .lock()
+                        .entry(self.debug_get_task_name(task_id))
+                        .or_default()
+                        .add_counts(inner);
+                }
 
-            let meta_restored = inner.flags.meta_restored();
-            let data_restored = inner.flags.data_restored();
+                // Encode meta directly from TaskStorage reference (no clone needed)
+                let meta = encode_meta
+                    .then(|| {
+                        encode_category(task_id, inner, SpecificTaskDataCategory::Meta, buffer)
+                    })
+                    .flatten();
 
-            // Encode meta/data directly from TaskStorage
-            let meta = meta_restored.then(|| inner.clone_meta_snapshot());
-            let data = data_restored.then(|| inner.clone_data_snapshot());
+                // Encode data directly from TaskStorage reference (no clone needed)
+                let data = encode_data
+                    .then(|| {
+                        encode_category(task_id, inner, SpecificTaskDataCategory::Data, buffer)
+                    })
+                    .flatten();
 
-            // Capture task type if this is a new task that needs cache persistence
-            let task_type = inner.flags.new_persistent_task().then(|| {
-                inner
-                    .get_persistent_task_type()
-                    .expect("new tasks must have a persistent_task_type")
-                    .clone()
-            });
+                // Capture task type if this is a new task that needs cache persistence
+                let task_type = inner.flags.new_persistent_task().then(|| {
+                    inner
+                        .get_persistent_task_type()
+                        .expect("new tasks must have a persistent_task_type")
+                        .clone()
+                });
 
-            (meta, data, task_type)
-        };
-        let process = |task_id: TaskId,
-                       (meta, data, task_type): (
-            Option<TaskStorage>,
-            Option<TaskStorage>,
-            Option<Arc<CachedTaskType>>,
-        ),
-                       buffer: &mut TurboBincodeBuffer| {
-            #[cfg(feature = "print_cache_item_size")]
-            if let Some(ref m) = meta {
-                task_cache_stats
-                    .lock()
-                    .entry(self.debug_get_task_name(task_id))
-                    .or_default()
-                    .add_counts(m);
-            }
-            let meta = meta
-                .and_then(|d| encode_category(task_id, &d, SpecificTaskDataCategory::Meta, buffer));
-            let data = data
-                .and_then(|d| encode_category(task_id, &d, SpecificTaskDataCategory::Data, buffer));
-            SnapshotItem {
-                task_id,
-                meta,
-                data,
-                task_type,
-            }
-        };
-        let process_snapshot = |task_id: TaskId,
-                                inner: Box<TaskStorage>,
-                                buffer: &mut TurboBincodeBuffer| {
-            if task_id.is_transient() {
-                return SnapshotItem {
+                SnapshotItem {
                     task_id,
-                    meta: None,
-                    data: None,
-                    task_type: None,
-                };
-            }
+                    meta,
+                    data,
+                    task_type,
+                }
+            };
 
-            #[cfg(feature = "print_cache_item_size")]
-            if inner.flags.meta_modified() {
-                task_cache_stats
-                    .lock()
-                    .entry(self.debug_get_task_name(task_id))
-                    .or_default()
-                    .add_counts(&inner);
-            }
-
-            // Capture task type if this is a new task (from snapshot's modified flags)
-            let task_type = inner.flags.new_persistent_task().then(|| {
-                inner
-                    .get_persistent_task_type()
-                    .expect(
-                        "new_persistent_task can only be set if there is a persistent_task_type",
-                    )
-                    .clone()
-            });
-
-            // Encode meta/data directly from TaskStorage snapshot
-            let meta = inner
-                .flags
-                .meta_modified()
-                .then(|| encode_category(task_id, &inner, SpecificTaskDataCategory::Meta, buffer))
-                .flatten();
-            let data = inner
-                .flags
-                .data_modified()
-                .then(|| encode_category(task_id, &inner, SpecificTaskDataCategory::Data, buffer))
-                .flatten();
-
-            SnapshotItem {
+        // Process tasks from the main storage map (uses restored flags)
+        let process = |task_id: TaskId, inner: &TaskStorage, buffer: &mut TurboBincodeBuffer| {
+            encode_snapshot_item(
                 task_id,
-                meta,
-                data,
-                task_type,
-            }
+                inner,
+                inner.flags.meta_restored(),
+                inner.flags.data_restored(),
+                buffer,
+            )
         };
 
-        let snapshot = self
-            .storage
-            .take_snapshot(&preprocess, &process, &process_snapshot);
+        // Process tasks that were accessed during snapshot mode (uses modified flags)
+        let process_snapshot =
+            |task_id: TaskId, inner: Box<TaskStorage>, buffer: &mut TurboBincodeBuffer| {
+                encode_snapshot_item(
+                    task_id,
+                    &inner,
+                    inner.flags.meta_modified(),
+                    inner.flags.data_modified(),
+                    buffer,
+                )
+            };
 
+        let snapshot = self.storage.take_snapshot(&process, &process_snapshot);
+
+        // We peak all the iterators to avoid calling into the persistence layer if everything is
+        // empty.
         let task_snapshots = snapshot
             .into_iter()
             .filter_map(|iter| {
-                let mut iter = iter
-                    .filter(|item| {
-                        item.meta.is_some() || item.data.is_some() || item.task_type.is_some()
-                    })
-                    .peekable();
+                let mut iter = iter.filter(|item| !item.is_empty()).peekable();
                 iter.peek().is_some().then_some(iter)
             })
             .collect::<Vec<_>>();
