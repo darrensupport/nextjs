@@ -501,7 +501,11 @@ export function completeSoftNavigation(
       apply: shouldScroll
         ? segmentPathsToScrollTo !== null
           ? true
-          : oldState.focusAndScrollRef.apply
+          : // Also apply scroll if we have a hash fragment, even if the hash didn't change.
+            // This allows clicking the same hash link multiple times to scroll each time.
+            onlyHashChange || (shouldScroll && url.hash !== '')
+            ? true
+            : oldState.focusAndScrollRef.apply
         : oldState.focusAndScrollRef.apply,
       onlyHashChange,
       hashFragment:
