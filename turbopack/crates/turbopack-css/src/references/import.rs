@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use anyhow::Result;
 use lightningcss::{
     media_query::MediaList,
@@ -18,6 +20,7 @@ use crate::{
     chunk::CssImport,
     code_gen::{CodeGenerateable, CodeGeneration},
     references::css_resolve,
+    util::stringify_js,
 };
 
 #[turbo_tasks::value(eq = "manual", serialization = "none", shared)]
@@ -159,15 +162,50 @@ impl CodeGenerateable for ImportAssetReference {
         _context: Vc<Box<dyn ChunkingContext>>,
     ) -> Result<Vc<CodeGeneration>> {
         let mut imports = vec![];
+
         if let Request::Uri {
             protocol,
             remainder,
             ..
         } = &*self.request.await?
         {
-            imports.push(CssImport::External(ResolvedVc::cell(
-                format!("{protocol}{remainder}").into(),
-            )))
+            let attrs = self.attributes.await?;
+
+            let mut css = String::new();
+
+            css.push_str("@import ");
+            css.push_str(&stringify_js(&format!("{protocol}{remainder}")));
+
+            match &*attrs {
+                ImportAttributes::LightningCss {
+                    layer_name,
+                    supports,
+                    media,
+                } => {
+                    if let Some(layer) = layer_name {
+                        write!(
+                            &mut css,
+                            " layer({})",
+                            layer.to_css_string(Default::default())?
+                        )?;
+                    }
+
+                    if let Some(supports) = supports {
+                        write!(
+                            &mut css,
+                            " supports({})",
+                            supports.to_css_string(Default::default())?
+                        )?;
+                    }
+
+                    if !media.media_queries.is_empty() {
+                        write!(&mut css, " {}", media.to_css_string(Default::default())?)?;
+                    }
+                }
+            }
+
+            css.push(';');
+            imports.push(CssImport::External(ResolvedVc::cell(css.into())));
         }
 
         Ok(CodeGeneration { imports }.cell())
