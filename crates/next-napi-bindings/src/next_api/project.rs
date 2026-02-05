@@ -1195,6 +1195,29 @@ pub fn project_entrypoints_subscribe(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TaskInput, Encode, Decode, TraceRawVcs)]
+enum HmrTarget {
+    Client,
+    Server,
+}
+
+unsafe impl turbo_tasks::NonLocalValue for HmrTarget {}
+
+impl std::str::FromStr for HmrTarget {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "client" => Ok(HmrTarget::Client),
+            "server" => Ok(HmrTarget::Server),
+            _ => Err(format!(
+                "Invalid HMR target: '{}'. Expected 'client' or 'server'",
+                s
+            )),
+        }
+    }
+}
+
 #[turbo_tasks::value(serialization = "none")]
 struct HmrUpdateWithIssues {
     update: ReadRef<Update>,
@@ -1204,12 +1227,34 @@ struct HmrUpdateWithIssues {
 }
 
 #[turbo_tasks::function(operation)]
+fn project_client_hmr_update_operation(
+    project: ResolvedVc<Project>,
+    chunk_name: RcStr,
+    state: ResolvedVc<VersionState>,
+) -> Vc<Update> {
+    project.client_hmr_update(chunk_name, *state)
+}
+
+#[turbo_tasks::function(operation)]
+fn project_server_hmr_update_operation(
+    project: ResolvedVc<Project>,
+    chunk_name: RcStr,
+    state: ResolvedVc<VersionState>,
+) -> Vc<Update> {
+    project.server_hmr_update(chunk_name, *state)
+}
+
+#[turbo_tasks::function(operation)]
 async fn hmr_update_with_issues_operation(
     project: ResolvedVc<Project>,
-    identifier: RcStr,
+    chunk_name: RcStr,
     state: ResolvedVc<VersionState>,
+    target: HmrTarget,
 ) -> Result<Vc<HmrUpdateWithIssues>> {
-    let update_op = project_hmr_update_operation(project, identifier, state);
+    let update_op = match target {
+        HmrTarget::Client => project_client_hmr_update_operation(project, chunk_name, state),
+        HmrTarget::Server => project_server_hmr_update_operation(project, chunk_name, state),
+    };
     let update = update_op.read_strongly_consistent().await?;
     let issues = get_issues(update_op, NEXT_ISSUE_FILTER).await?;
     let diagnostics = get_diagnostics(update_op).await?;
@@ -1223,42 +1268,52 @@ async fn hmr_update_with_issues_operation(
     .cell())
 }
 
-#[turbo_tasks::function(operation)]
-fn project_hmr_update_operation(
-    project: ResolvedVc<Project>,
-    identifier: RcStr,
-    state: ResolvedVc<VersionState>,
-) -> Vc<Update> {
-    project.hmr_update(identifier, *state)
-}
-
-#[tracing::instrument(level = "info", name = "get HMR events", skip(project, func))]
+#[tracing::instrument(level = "info", name = "get HMR events", skip(project, func), fields(target = %target))]
 #[napi(ts_return_type = "{ __napiType: \"RootTask\" }")]
 pub fn project_hmr_events(
     #[napi(ts_arg_type = "{ __napiType: \"Project\" }")] project: External<ProjectInstance>,
-    identifier: RcStr,
+    chunk_name: RcStr,
+    target: String,
     func: JsFunction,
 ) -> napi::Result<External<RootTask>> {
+    let hmr_target = target
+        .parse::<HmrTarget>()
+        .map_err(napi::Error::from_reason)?;
+
     let container = project.container;
     let session = TransientInstance::new(());
     subscribe(
         project.turbopack_ctx.clone(),
         func,
         {
-            let outer_identifier = identifier.clone();
+            let outer_chunk_name = chunk_name.clone();
             let session = session.clone();
             move || {
-                let identifier: RcStr = outer_identifier.clone();
+                let chunk_name: RcStr = outer_chunk_name.clone();
                 let session = session.clone();
                 async move {
                     let project = container.project().to_resolved().await?;
-                    let state = project
-                        .hmr_version_state(identifier.clone(), session)
-                        .to_resolved()
-                        .await?;
+                    let state = match hmr_target {
+                        HmrTarget::Client => {
+                            project
+                                .client_hmr_version_state(chunk_name.clone(), session)
+                                .to_resolved()
+                                .await?
+                        }
+                        HmrTarget::Server => {
+                            project
+                                .server_hmr_version_state(chunk_name.clone(), session)
+                                .to_resolved()
+                                .await?
+                        }
+                    };
 
-                    let update_op =
-                        hmr_update_with_issues_operation(project, identifier.clone(), state);
+                    let update_op = hmr_update_with_issues_operation(
+                        project,
+                        chunk_name.clone(),
+                        state,
+                        hmr_target,
+                    );
                     let update = update_op.read_strongly_consistent().await?;
                     let HmrUpdateWithIssues {
                         update,
@@ -1293,7 +1348,7 @@ pub fn project_hmr_events(
                 .collect::<Vec<_>>();
 
             let identifier = ResourceIdentifier {
-                path: identifier.clone(),
+                path: chunk_name.clone(),
                 headers: None,
             };
             let update = match update.as_deref() {
@@ -1319,28 +1374,46 @@ pub fn project_hmr_events(
 
 #[napi(object)]
 struct HmrIdentifiers {
-    pub identifiers: Vec<RcStr>,
+    pub chunk_paths: Vec<RcStr>,
 }
 
 #[turbo_tasks::value(serialization = "none")]
 struct HmrIdentifiersWithIssues {
-    identifiers: ReadRef<Vec<RcStr>>,
+    chunk_paths: ReadRef<Vec<RcStr>>,
     issues: Arc<Vec<ReadRef<PlainIssue>>>,
     diagnostics: Arc<Vec<ReadRef<PlainDiagnostic>>>,
     effects: Arc<Effects>,
 }
 
 #[turbo_tasks::function(operation)]
+fn project_container_client_hmr_identifiers_operation(
+    container: ResolvedVc<ProjectContainer>,
+) -> Vc<Vec<RcStr>> {
+    container.client_hmr_identifiers()
+}
+
+#[turbo_tasks::function(operation)]
+fn project_server_hmr_identifiers_operation(
+    container: ResolvedVc<ProjectContainer>,
+) -> Vc<Vec<RcStr>> {
+    container.project().server_hmr_identifiers()
+}
+
+#[turbo_tasks::function(operation)]
 async fn get_hmr_identifiers_with_issues_operation(
     container: ResolvedVc<ProjectContainer>,
+    target: HmrTarget,
 ) -> Result<Vc<HmrIdentifiersWithIssues>> {
-    let hmr_identifiers_op = project_container_hmr_identifiers_operation(container);
+    let hmr_identifiers_op = match target {
+        HmrTarget::Client => project_container_client_hmr_identifiers_operation(container),
+        HmrTarget::Server => project_server_hmr_identifiers_operation(container),
+    };
     let hmr_identifiers = hmr_identifiers_op.read_strongly_consistent().await?;
     let issues = get_issues(hmr_identifiers_op, NEXT_ISSUE_FILTER).await?;
     let diagnostics = get_diagnostics(hmr_identifiers_op).await?;
     let effects = Arc::new(get_effects(hmr_identifiers_op).await?);
     Ok(HmrIdentifiersWithIssues {
-        identifiers: hmr_identifiers,
+        chunk_paths: hmr_identifiers,
         issues,
         diagnostics,
         effects,
@@ -1348,28 +1421,26 @@ async fn get_hmr_identifiers_with_issues_operation(
     .cell())
 }
 
-#[turbo_tasks::function(operation)]
-fn project_container_hmr_identifiers_operation(
-    container: ResolvedVc<ProjectContainer>,
-) -> Vc<Vec<RcStr>> {
-    container.hmr_identifiers()
-}
-
-#[tracing::instrument(level = "info", name = "get HMR identifiers", skip_all)]
+#[tracing::instrument(level = "info", name = "get HMR identifiers", skip(project, func), fields(target = %target))]
 #[napi(ts_return_type = "{ __napiType: \"RootTask\" }")]
 pub fn project_hmr_identifiers_subscribe(
     #[napi(ts_arg_type = "{ __napiType: \"Project\" }")] project: External<ProjectInstance>,
+    target: String,
     func: JsFunction,
 ) -> napi::Result<External<RootTask>> {
+    let hmr_target = target
+        .parse::<HmrTarget>()
+        .map_err(napi::Error::from_reason)?;
+
     let container = project.container;
     subscribe(
         project.turbopack_ctx.clone(),
         func,
         move || async move {
             let hmr_identifiers_with_issues_op =
-                get_hmr_identifiers_with_issues_operation(container);
+                get_hmr_identifiers_with_issues_operation(container, hmr_target);
             let HmrIdentifiersWithIssues {
-                identifiers,
+                chunk_paths,
                 issues,
                 diagnostics,
                 effects,
@@ -1378,14 +1449,14 @@ pub fn project_hmr_identifiers_subscribe(
                 .await?;
             effects.apply().await?;
 
-            Ok((identifiers.clone(), issues.clone(), diagnostics.clone()))
+            Ok((chunk_paths.clone(), issues.clone(), diagnostics.clone()))
         },
         move |ctx| {
-            let (identifiers, issues, diagnostics) = ctx.value;
+            let (chunk_paths, issues, diagnostics) = ctx.value;
 
             Ok(vec![TurbopackResult {
                 result: HmrIdentifiers {
-                    identifiers: ReadRef::into_owned(identifiers),
+                    chunk_paths: ReadRef::into_owned(chunk_paths),
                 },
                 issues: issues
                     .iter()
